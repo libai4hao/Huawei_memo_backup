@@ -23,7 +23,7 @@ Pure Python, minimal dependencies, works out of the box. Ideal for switching pho
 
 ## Installation
 
-Requires Python 3.9+.
+Requires Python 3.10+ (reportlab, which powers PDF export, dropped 3.9 in its current releases).
 
 ```bash
 git clone https://github.com/<your-name>/HuaweiMemoBackup.git

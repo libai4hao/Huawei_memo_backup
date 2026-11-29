@@ -23,7 +23,7 @@
 
 ## 安装
 
-需要 Python 3.9+。
+需要 Python 3.10+（PDF 导出依赖的 reportlab 新版已不再支持 3.9）。
 
 ```bash
 git clone https://github.com/<your-name>/HuaweiMemoBackup.git
