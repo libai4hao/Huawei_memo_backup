@@ -77,6 +77,8 @@ class HuaweiCloudClient:
         self._load_cookies(self.cookie)
         # 由列表接口返回，详情/下载都需要
         self.start_cursor: str = ""
+        # 403 提示是否已打印（实例级，避免跨实例静默）
+        self._warned_403 = False
 
     def _load_cookies(self, cookie_str: str) -> None:
         for part in cookie_str.split(";"):
@@ -392,6 +394,7 @@ class HuaweiCloudClient:
                     note_guid=note.guid,
                     resource_type=to_int(f.get("resourceType")),
                     resource_length=to_int(f.get("resourceLength")),
+                    hash=str(f.get("hash") or f.get("fileHash") or ""),
                     is_original="_original." in usage,
                     raw=f,
                 )
@@ -504,13 +507,12 @@ class HuaweiCloudClient:
         except OSError:
             pass
 
-    _warned_403 = False
-
     def _warn_403_once(self) -> None:
-        if HuaweiCloudClient._warned_403:
+        """403 只在本次备份里提示一次，避免刷屏（按实例计数，不跨实例共享）。"""
+        if self._warned_403:
             logger.warning("下载附件失败：403 Forbidden（已忽略后续同类提示）。")
             return
-        HuaweiCloudClient._warned_403 = True
+        self._warned_403 = True
         logger.warning(
             "下载图片 403 Forbidden：登录会话可能已过期（图片下载的令牌服务校验较严）。\n"
             "  → 请重新登录 cloud.huawei.com，复制最新的完整 Cookie 存成 cookie.txt，\n"

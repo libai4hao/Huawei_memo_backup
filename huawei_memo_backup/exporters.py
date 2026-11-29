@@ -16,7 +16,7 @@ import re
 from datetime import datetime
 from typing import Optional
 
-from .models import Attachment, Note, Todo, guard_reserved_name
+from .models import Note, Todo, guard_reserved_name
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,16 @@ def _fmt_time(dt: Optional[datetime]) -> str:
 def _epoch(dt: Optional[datetime]) -> int:
     """datetime -> 整数秒时间戳（无则 0）。"""
     return int(dt.timestamp()) if dt else 0
+
+
+def _todo_extras(todo: Todo) -> list[str]:
+    """待办的补充时间信息（截止 / 提醒），都没有则返回空列表。"""
+    extras: list[str] = []
+    if todo.due_dt:
+        extras.append(f"截止：{_fmt_time(todo.due_dt)}")
+    if todo.reminder_dt:
+        extras.append(f"提醒：{_fmt_time(todo.reminder_dt)}")
+    return extras
 
 
 def _set_file_times(path: str, created_dt: Optional[datetime], modified_dt: Optional[datetime]) -> None:
@@ -206,7 +216,8 @@ class TxtExporter(BaseExporter):
         lines = ["待办清单", "=" * 40, ""]
         for t in todos:
             mark = "[x]" if t.completed else "[ ]"
-            extra = f"  (提醒：{_fmt_time(t.reminder_dt)})" if t.reminder_dt else ""
+            extras = _todo_extras(t)
+            extra = f"  ({'; '.join(extras)})" if extras else ""
             lines.append(f"{mark} {t.body}{extra}")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
@@ -253,7 +264,8 @@ class MarkdownExporter(BaseExporter):
         parts = ["# 待办清单", ""]
         for t in todos:
             mark = "x" if t.completed else " "
-            extra = f"（提醒：{_fmt_time(t.reminder_dt)}）" if t.reminder_dt else ""
+            extras = _todo_extras(t)
+            extra = f"（{'；'.join(extras)}）" if extras else ""
             parts.append(f"- [{mark}] {t.body}{extra}")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(parts) + "\n")
@@ -261,7 +273,7 @@ class MarkdownExporter(BaseExporter):
 
 
 class HtmlExporter(BaseExporter):
-    """导出为单个 HTML（笔记 + 待办，带目录、样式、内联图片）。"""
+    """导出为单个 HTML（笔记 + 待办，带排序控件、样式、内联图片）。"""
 
     name = "html"
 
@@ -276,7 +288,6 @@ class HtmlExporter(BaseExporter):
     .meta { color: #888; font-size: .82rem; margin-bottom: 10px; }
     .content { white-space: pre-wrap; word-break: break-word; }
     .content img { max-width: 100%; border-radius: 6px; margin: 8px 0; display: block; }
-    .toc a { display: block; color: #2a6; text-decoration: none; padding: 2px 0; }
     .todo { list-style: none; padding-left: 0; }
     .todo li { padding: 3px 0; }
     .done { color: #999; text-decoration: line-through; }
@@ -420,7 +431,8 @@ class HtmlExporter(BaseExporter):
         for i, t in enumerate(todos):
             cls = "done" if t.completed else ""
             box = "☑" if t.completed else "☐"
-            extra = f'<span class="meta">（提醒：{_fmt_time(t.reminder_dt)}）</span>' if t.reminder_dt else ""
+            extras = _todo_extras(t)
+            extra = f'<span class="meta">（{"；".join(extras)}）</span>' if extras else ""
             items.append(f'<li class="{cls}" data-index="{i}">{box} {html.escape(t.body)} {extra}</li>')
         return (
             f"{controls}"
@@ -520,7 +532,8 @@ class PdfExporter(BaseExporter):
             todo_story = [Paragraph(self._mixed("待办清单"), head_style), Spacer(1, 8)]
             for t in todos:
                 mark = "[x]" if t.completed else "[  ]"
-                extra = f"　（提醒：{_fmt_time(t.reminder_dt)}）" if t.reminder_dt else ""
+                extras = _todo_extras(t)
+                extra = f"　（{'；'.join(extras)}）" if extras else ""
                 todo_story.append(Paragraph(self._mixed(f"{mark} {t.body}{extra}"), body_style))
             todo_doc.build(todo_story)
             paths.append(todo_path)

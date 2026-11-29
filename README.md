@@ -119,7 +119,7 @@ You can also provide the cookie via the `HUAWEI_CLOUD_COOKIE` environment variab
 ```
 output/
 ├── attachments/            # Downloaded original images/attachments (shared by all formats)
-│   └── some-note_1.jpg
+│   └── some-note_a1b2c3d4_1.jpg
 ├── json/
 │   └── notes.json          # Structured data: notes + to-dos + categories (all together)
 ├── html/
@@ -139,6 +139,8 @@ output/
 - **json**: notes and to-dos are kept together in one file.
 - **html / pdf**: notes and to-dos are split into two separate files.
 - **md / txt**: each note is filed under `md/<category>/` or `txt/<category>/` based on its Huawei Notepad category; the to-do list sits at the root of `md/` and `txt/`.
+- **Repeated runs**: every run writes a new snapshot (`notes_2.html`, `some-note_2.md`, …) instead of overwriting, so an older good backup is never damaged by a bad run.
+- **failed-notes.txt**: appears at the output root only when some notes could not be fetched; those notes are skipped rather than exported with an empty body, and the CLI exits with code `3`.
 
 ---
 
@@ -168,6 +170,17 @@ The tool calls Huawei Cloud's internal APIs (a login cookie is required):
 - **Chinese not showing in PDF**: a built-in reportlab CJK font is used; if issues persist, pass `--pdf-font` with a local CJK TTF (e.g. `C:\Windows\Fonts\msyh.ttc` on Windows).
 - **Image download returns 403**: the login session has expired (image download goes through the stricter `/proxy` token service). Log in again on cloud.huawei.com and copy a fresh cookie.
 - **Some images didn't download**: handwritten/graffiti notes download their rendered `graffiti.jpg`; attachments missing `assetId/versionId` are skipped but their filenames are kept — check the raw attachment info in `notes.json`.
+
+---
+
+## Development
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -s tests -t . -v
+```
+
+The test suite is offline: HTTP calls are replaced by fake sessions, so no real account or cookie is needed. CI runs the same command on Python 3.9 / 3.12 / 3.13 (see `.github/workflows/ci.yml`).
 
 ---
 

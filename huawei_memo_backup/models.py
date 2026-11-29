@@ -155,6 +155,7 @@ class Note:
         return {
             "guid": self.guid,
             "kind": self.kind,
+            "note_guid": self.note_guid,
             "title": self.title,
             "folder": self.folder,
             "favorite": self.favorite,
@@ -203,6 +204,10 @@ class Todo:
     def reminder_dt(self) -> Optional[datetime]:
         return _to_datetime(self.reminder_time)
 
+    @property
+    def due_dt(self) -> Optional[datetime]:
+        return _to_datetime(self.due_date)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "guid": self.guid,
@@ -212,6 +217,7 @@ class Todo:
             "created": self.created,
             "modified": self.modified,
             "due_date": self.due_date,
+            "due_readable": self.due_dt.isoformat() if self.due_dt else None,
             "reminder_time": self.reminder_time,
             "reminder_readable": self.reminder_dt.isoformat() if self.reminder_dt else None,
         }

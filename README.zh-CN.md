@@ -119,7 +119,7 @@ python -m huawei_memo_backup --config config.json -y
 ```
 output/
 ├── attachments/            # 自动下载的原图/附件（所有格式共用）
-│   └── 某条笔记_1.jpg
+│   └── 某条笔记_a1b2c3d4_1.jpg
 ├── json/
 │   └── notes.json          # 笔记 + 待办 + 分类的结构化数据（合在一起）
 ├── html/
@@ -139,6 +139,8 @@ output/
 - **json**：笔记与待办合在一个文件里。
 - **html / pdf**：笔记与待办各拆成两份。
 - **md / txt**：每条笔记按华为备忘录里的分类归到 `md/<分类>/`、`txt/<分类>/` 下；待办清单放在 `md/`、`txt/` 目录根部。
+- **重复运行**：每次运行生成新快照（`notes_2.html`、`某条笔记_2.md` …），不会覆盖旧文件，避免一次失败的运行毁掉上一份好备份。
+- **failed-notes.txt**：只有当部分笔记详情拉取失败时才会出现在输出根目录；这些笔记会被跳过而不是导出成空正文，命令以退出码 `3` 结束。
 
 ---
 
@@ -168,6 +170,17 @@ output/
 - **PDF 中文不显示**：内置使用 reportlab 的中文字体；如仍有问题，用 `--pdf-font` 指定本机一个中文 TTF（如 Windows 的 `C:\Windows\Fonts\msyh.ttc`）。
 - **图片下载报 403**：登录会话已过期（图片下载走 `/proxy` 令牌服务，校验比文字接口更严）。重新登录 cloud.huawei.com 复制最新 Cookie 即可。
 - **图片没下载下来**：手写涂鸦笔记会下载其渲染好的 `graffiti.jpg`；若个别附件缺少 `assetId/versionId` 会跳过并保留文件名，可在 `notes.json` 中查看附件原始信息。
+
+---
+
+## 开发与测试
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -s tests -t . -v
+```
+
+测试全部离线：HTTP 调用由假 session 替代，不需要真实账号或 Cookie。CI 在 Python 3.9 / 3.12 / 3.13 上跑同一条命令（见 `.github/workflows/ci.yml`）。
 
 ---
 

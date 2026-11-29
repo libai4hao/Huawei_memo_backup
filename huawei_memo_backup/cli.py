@@ -195,6 +195,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     logger.info("导出格式：%s", ", ".join(settings["formats"]))
     logger.info("输出目录：%s", os.path.abspath(settings["output_dir"]))
+    if args.cookie:
+        logger.warning(
+            "Cookie 通过 --cookie 传入，会留在 shell 历史与进程命令行里；"
+            "建议改用 --cookie-file <文件> 或写进配置文件。"
+        )
 
     try:
         results = run_backup(
