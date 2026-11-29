@@ -13,6 +13,39 @@ from typing import Any, Optional, Union
 
 _INVALID_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
 
+# Windows 保留设备名：即便带扩展名也不建议使用，否则资源管理器/云同步/打包工具会异常
+_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def guard_reserved_name(name: str) -> str:
+    """给 Windows 保留名加下划线前缀（CON -> _CON）。"""
+    if name.split(".")[0].strip().upper() in _RESERVED_NAMES:
+        return f"_{name}"
+    return name
+
+
+def to_bool(value: Any) -> bool:
+    """把接口字段转成布尔。
+
+    华为接口部分字段会返回 "0" / "false" 这类字符串，直接用 bool() 会得到 True，
+    因此这里显式按真值语义判断。
+    """
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y", "on")
+    return bool(value)
+
+
+def to_int(value: Any, default: int = 0) -> int:
+    """宽松转整数：接口偶发返回空串或非数字时不要整批崩掉。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
 
 def _to_datetime(ts: Optional[int]) -> Optional[datetime]:
     """把华为返回的时间戳（秒或毫秒）转换为本地 datetime。"""
@@ -86,6 +119,8 @@ class Note:
     # 保留原始数据，方便排查网页端到底返回了什么
     raw_summary: dict[str, Any] = field(default_factory=dict)
     raw_detail: dict[str, Any] = field(default_factory=dict)
+    # 详情拉取失败时写入原因，导出阶段据此跳过，避免产出空正文的假笔记
+    detail_error: str = ""
 
     @property
     def created_dt(self) -> Optional[datetime]:
@@ -113,7 +148,7 @@ class Note:
             base = "无标题"
         if len(base) > max_len:
             base = base[:max_len].rstrip()
-        return base
+        return guard_reserved_name(base or "无标题")
 
     def to_dict(self) -> dict[str, Any]:
         """转成可 JSON 序列化的字典。"""
@@ -129,6 +164,7 @@ class Note:
             "modified_readable": self.modified_dt.isoformat() if self.modified_dt else None,
             "text_content": self.text_content,
             "html_content": self.html_content,
+            "detail_error": self.detail_error,
             "attachments": [
                 {
                     "name": a.name,

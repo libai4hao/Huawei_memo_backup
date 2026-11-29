@@ -32,17 +32,22 @@ def _setup_logging(verbose: bool) -> None:
 def _load_config(path: str) -> dict:
     if not os.path.exists(path):
         raise SystemExit(f"配置文件不存在：{path}")
-    with open(path, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+    # utf-8-sig：兼容记事本保存的带 BOM 文件（否则 json.load 会直接报错）
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            return json.load(fh)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"配置文件不是合法 JSON：{path}（{exc}）") from exc
 
 
 def _normalize_cookie(cookie: str) -> str:
-    """去掉换行等，避免粘贴时混入的空白破坏 Cookie。"""
-    return " ".join(cookie.split()).strip()
+    """去掉换行 / BOM 等，避免粘贴或文件保存时混入的空白破坏 Cookie。"""
+    return " ".join(cookie.replace("\ufeff", " ").split()).strip()
 
 
 def _read_cookie_from_file(path: str) -> str:
-    with open(path, "r", encoding="utf-8") as fh:
+    # utf-8-sig：BOM 会粘成 \ufeffJSESSIONID，导致登录态静默失效
+    with open(path, "r", encoding="utf-8-sig") as fh:
         return _normalize_cookie(fh.read())
 
 
@@ -78,7 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="华为云空间备忘录备份工具：抓取网页端备忘录并导出为多种格式。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--cookie", help="登录 cloud.huawei.com 后复制的 Cookie 字符串")
+    parser.add_argument(
+        "--cookie",
+        help="登录 cloud.huawei.com 后复制的 Cookie 字符串"
+             "（会留在 shell 历史和进程列表里，建议改用 --cookie-file）",
+    )
     parser.add_argument("--cookie-file", help="保存 Cookie 的文本文件路径")
     parser.add_argument("--config", help="JSON 配置文件路径（可写入 cookie/formats 等）")
     parser.add_argument(
@@ -90,7 +99,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"导出格式，可多选：{', '.join(SUPPORTED_FORMATS)}（默认全部）",
     )
     parser.add_argument(
-        "-o", "--output", default="output", help="输出目录（默认：output）"
+        "-o", "--output", default=None,
+        help="输出目录（默认：output；也可在配置文件里写 output_dir）",
     )
     parser.add_argument(
         "--no-attachments", action="store_true", help="不下载图片等附件"
@@ -99,10 +109,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-todos", action="store_true", help="不导出待办事项"
     )
     parser.add_argument(
-        "--interval", type=float, default=0.5, help="每条详情请求之间的间隔秒数（默认 0.5）"
+        "--interval", type=float, default=None,
+        help="每条详情请求之间的间隔秒数（默认 0.5）",
     )
     parser.add_argument(
-        "--pdf-font", default="", help="导出 PDF 时使用的中文 TTF 字体文件路径（可选）"
+        "--pdf-font", default=None,
+        help="导出 PDF 时使用的中文 TTF 字体文件路径（可选）",
     )
     parser.add_argument(
         "-y", "--yes", action="store_true", help="非交互模式：不弹出任何提示"
@@ -112,20 +124,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def resolve_settings(args: argparse.Namespace) -> dict:
-    """合并配置文件、命令行参数、交互输入，得到最终配置。"""
+    """合并配置文件、命令行参数、交互输入，得到最终配置。
+
+    优先级：命令行 > 配置文件 > 环境变量。命令行用 None 作默认值，
+    这样「显式传了和默认值相同的参数」也能正确覆盖配置文件。
+    """
     config: dict = {}
     if args.config:
         config = _load_config(args.config)
 
-    cookie = args.cookie or config.get("cookie") or os.environ.get("HUAWEI_CLOUD_COOKIE", "")
+    cookie = args.cookie or ""
     if not cookie and args.cookie_file:
         cookie = _read_cookie_from_file(args.cookie_file)
+    if not cookie:
+        cookie = config.get("cookie") or ""
     if not cookie and config.get("cookie_file"):
         cookie = _read_cookie_from_file(config["cookie_file"])
+    if not cookie:
+        cookie = os.environ.get("HUAWEI_CLOUD_COOKIE", "")
 
     formats = args.format or config.get("formats") or None
 
-    output_dir = args.output if args.output != "output" else config.get("output_dir", args.output)
+    output_dir = args.output or config.get("output_dir") or "output"
 
     download_attachments = config.get("download_attachments", True)
     if args.no_attachments:
@@ -135,8 +155,11 @@ def resolve_settings(args: argparse.Namespace) -> dict:
     if args.no_todos:
         include_todos = False
 
-    interval = args.interval if args.interval != 0.5 else config.get("request_interval", 0.5)
-    pdf_font = args.pdf_font or config.get("pdf_font", "")
+    if args.interval is not None:
+        interval = args.interval
+    else:
+        interval = config.get("request_interval", 0.5)
+    pdf_font = args.pdf_font if args.pdf_font is not None else config.get("pdf_font", "")
 
     # 交互补全（非 -y 模式）
     if not args.yes:
@@ -187,8 +210,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         logger.error("备份失败：%s", exc)
         return 1
 
-    total_files = sum(len(v) for v in results.values())
+    total_files = sum(len(v) for k, v in results.items() if k != "_failed")
     logger.info("完成！共生成 %d 个文件，保存在：%s", total_files, os.path.abspath(settings["output_dir"]))
+    if results.get("_failed"):
+        logger.warning("部分笔记未能备份，清单：%s", results["_failed"][0])
+        return 3
     return 0
 
 

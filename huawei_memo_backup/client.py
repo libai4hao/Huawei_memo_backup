@@ -16,14 +16,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import uuid
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator
 from urllib.parse import quote
 
 import requests
 
-from .models import Attachment, Note, Todo
+from .models import Attachment, Note, Todo, to_bool, to_int
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +80,8 @@ class HuaweiCloudClient:
 
     def _load_cookies(self, cookie_str: str) -> None:
         for part in cookie_str.split(";"):
-            part = part.strip()
+            # 兼容记事本保存的 cookie.txt：BOM 会粘在第一个 cookie 名前面
+            part = part.replace("\ufeff", "").strip()
             if "=" not in part:
                 continue
             key, value = part.split("=", 1)
@@ -96,13 +98,51 @@ class HuaweiCloudClient:
     def _trace_id() -> str:
         return uuid.uuid4().hex
 
+    # 批量请求下接口偶发 429/5xx 或连接重置，做有限次退避重试
+    MAX_RETRIES = 3
+    RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+
+    @staticmethod
+    def _retry_delay(resp: Any, attempt: int) -> float:
+        """优先遵守 Retry-After，否则指数退避（1s / 2s / 4s 上限 8s）。"""
+        retry_after = ""
+        if resp is not None:
+            retry_after = str(resp.headers.get("Retry-After") or "").strip()
+        if retry_after.isdigit():
+            return min(float(retry_after), 30.0)
+        return min(2 ** (attempt - 1), 8.0)
+
+    def _request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        """带退避重试的请求；仅对网络异常与 429/5xx 重试，4xx 直接返回。"""
+        last_error: Any = None
+        resp: Any = None
+        for attempt in range(1, self.MAX_RETRIES + 1):
+            resp = None
+            try:
+                resp = self.session.request(method, url, **kwargs)
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                last_error = exc
+            except requests.RequestException as exc:
+                raise HuaweiCloudError(f"请求 {url} 失败：{exc}") from exc
+            else:
+                if resp.status_code not in self.RETRY_STATUS:
+                    return resp
+                last_error = f"HTTP {resp.status_code}"
+            if attempt < self.MAX_RETRIES:
+                delay = self._retry_delay(resp, attempt)
+                logger.warning(
+                    "请求 %s 失败（%s），%.0fs 后重试（%d/%d）。",
+                    url, last_error, delay, attempt, self.MAX_RETRIES,
+                )
+                time.sleep(delay)
+        raise HuaweiCloudError(
+            f"请求 {url} 失败，已重试 {self.MAX_RETRIES} 次：{last_error}"
+        )
+
     def _post_json(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
-        try:
-            resp = self.session.post(
-                url, data=json.dumps(payload), timeout=self.timeout
-            )
-        except requests.RequestException as exc:
-            raise HuaweiCloudError(f"请求 {url} 失败：{exc}") from exc
+        resp = self._request(
+            "POST", url, data=json.dumps(payload), timeout=self.timeout
+        )
 
         if resp.status_code != 200:
             raise HuaweiCloudError(
@@ -127,17 +167,21 @@ class HuaweiCloudClient:
 
     @staticmethod
     def _check_result(url: str, data: dict[str, Any]) -> None:
-        """检查华为接口的 Result 业务码。"""
+        """检查华为接口的 Result 业务码。
+
+        只认白名单 code（0/200），其余一律视为业务错误——desc 里出现 "success"
+        并不代表成功（"not success" 之类也会命中），因此不再用文本兜底。
+        """
         result = data.get("Result")
-        if isinstance(result, dict):
-            code = str(result.get("code", "0"))
-            desc = result.get("desc", "")
-            # code "0" 且 desc 含 "not found" 属于单条资源问题，交由上层处理
-            if code not in ("0", "200", "") and "success" not in desc.lower():
-                raise HuaweiCloudError(
-                    f"接口 {url} 返回业务错误：code={code} desc={desc}"
-                    "（Cookie 失效、无权限或接口变更时常见）。"
-                )
+        if not isinstance(result, dict):
+            return
+        code = str(result.get("code", "0")).strip()
+        desc = str(result.get("desc") or "")
+        if code not in ("0", "200", ""):
+            raise HuaweiCloudError(
+                f"接口 {url} 返回业务错误：code={code} desc={desc}"
+                "（Cookie 失效、无权限或接口变更时常见）。"
+            )
 
     def _sleep(self) -> None:
         if self.request_interval:
@@ -146,25 +190,76 @@ class HuaweiCloudClient:
     # ------------------------------------------------------------------ #
     # 列表：笔记 + 待办 + 回收站
     # ------------------------------------------------------------------ #
+    # 会出现在响应里的分页/续拉字段名（接口未公开，按需探测）
+    _NEXT_CURSOR_KEYS = ("nextCursor", "nextPageToken", "nextPage", "endCursor")
+    _HAS_MORE_KEYS = ("hasMore", "has_more", "more")
+    MAX_PAGES = 200
+
+    @classmethod
+    def _next_cursor(cls, rsp: dict[str, Any], data: dict[str, Any]) -> str:
+        """从响应里探测「还有下一页」的游标；没有明确分页字段就返回空串。
+
+        注意：顶层 startCursor 是详情接口要回传的游标，不是翻页游标，不能复用。
+        """
+        for holder in (rsp, data):
+            for key in cls._NEXT_CURSOR_KEYS:
+                value = holder.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        for holder in (rsp, data):
+            for key in cls._HAS_MORE_KEYS:
+                if to_bool(holder.get(key)):
+                    cursor = str(holder.get("cursor") or holder.get("startCursor") or "").strip()
+                    return cursor
+        return ""
+
     def list_all(self) -> tuple[list[Note], list[Todo]]:
-        """一次拉取全部笔记与待办。"""
-        payload = {"guids": "", "traceId": self._trace_id()}
-        data = self._post_json(LIST_URL, payload)
-        self.start_cursor = str(data.get("startCursor") or "")
-        rsp = data.get("rspInfo") or {}
+        """拉取全部笔记与待办。
 
-        note_items = rsp.get("noteList")
-        if note_items is None:
-            raise HuaweiCloudError(
-                "列表接口未返回 noteList 字段，接口结构可能已变更。"
-                f"实际顶层字段：{list(data.keys())}，rspInfo 字段：{list(rsp.keys())}"
-            )
+        先拉一页；仅当响应里出现明确的分页字段时才会继续翻页（该分支受接口行为
+        约束，未经真实账号验证），并按 guid 去重，避免重复条目。
+        """
+        notes: list[Note] = []
+        todos: list[Todo] = []
+        seen_notes: set[str] = set()
+        seen_todos: set[str] = set()
+        cursor = ""
 
-        notes = [self._parse_note_summary(it) for it in note_items]
-        notes = [n for n in notes if n.guid]
+        for page in range(1, self.MAX_PAGES + 1):
+            payload: dict[str, Any] = {"guids": "", "traceId": self._trace_id()}
+            if cursor:
+                payload["startCursor"] = cursor
+            data = self._post_json(LIST_URL, payload)
+            if page == 1:
+                self.start_cursor = str(data.get("startCursor") or "")
+            rsp = data.get("rspInfo") or {}
 
-        todos = [self._parse_todo(it) for it in (rsp.get("taskList") or [])]
-        todos = [t for t in todos if t.body or t.guid]
+            note_items = rsp.get("noteList")
+            if note_items is None:
+                raise HuaweiCloudError(
+                    "列表接口未返回 noteList 字段，接口结构可能已变更。"
+                    f"实际顶层字段：{list(data.keys())}，rspInfo 字段：{list(rsp.keys())}"
+                )
+
+            for it in note_items:
+                note = self._parse_note_summary(it)
+                if note.guid and note.guid not in seen_notes:
+                    seen_notes.add(note.guid)
+                    notes.append(note)
+            for it in rsp.get("taskList") or []:
+                todo = self._parse_todo(it)
+                if (todo.body or todo.guid) and todo.guid not in seen_todos:
+                    seen_todos.add(todo.guid)
+                    todos.append(todo)
+
+            next_cursor = self._next_cursor(rsp, data)
+            if not next_cursor or next_cursor == cursor:
+                break
+            logger.info("列表第 %d 页返回 %d 条，继续翻页。", page, len(note_items))
+            cursor = next_cursor
+            self._sleep()
+        else:
+            logger.warning("列表翻页达到上限 %d 页，可能仍有数据未拉取。", self.MAX_PAGES)
 
         logger.info("获取到 %d 条笔记、%d 条待办。", len(notes), len(todos))
         return notes, todos
@@ -193,9 +288,9 @@ class HuaweiCloudClient:
             modified=data.get("modified") or data.get("modifyTime"),
             tag_id=str(data.get("tag_id") or ""),
             fold_id=str(data.get("fold_id") or ""),
-            favorite=bool(data.get("favorite")),
-            has_attachment=bool(data.get("has_attachment")),
-            has_todo=bool(data.get("has_todo")),
+            favorite=to_bool(data.get("favorite")),
+            has_attachment=to_bool(data.get("has_attachment")),
+            has_todo=to_bool(data.get("has_todo")),
             raw_summary={"item": item, "data": data},
         )
 
@@ -204,12 +299,12 @@ class HuaweiCloudClient:
         return Todo(
             guid=str(data.get("guid") or item.get("guid") or ""),
             body=str(data.get("mBody") or ""),
-            completed=bool(data.get("mComplete")),
+            completed=to_bool(data.get("mComplete")),
             created=data.get("mOrdinaDate") or data.get("mCreatedTime"),
             modified=data.get("mModifiedTime"),
             due_date=data.get("mDueDate"),
             reminder_time=data.get("mReminderTime"),
-            importance=int(data.get("mImportance") or 0),
+            importance=to_int(data.get("mImportance")),
             raw=data,
         )
 
@@ -295,8 +390,8 @@ class HuaweiCloudClient:
                     version_id=str(f.get("versionId") or ""),
                     kind=note.kind,
                     note_guid=note.guid,
-                    resource_type=int(f.get("resourceType") or 0),
-                    resource_length=int(f.get("resourceLength") or 0),
+                    resource_type=to_int(f.get("resourceType")),
+                    resource_length=to_int(f.get("resourceLength")),
                     is_original="_original." in usage,
                     raw=f,
                 )
@@ -304,13 +399,18 @@ class HuaweiCloudClient:
         return out
 
     def iter_notes_with_detail(self, notes: list[Note]) -> Iterator[Note]:
-        """依次拉取每条笔记的详情。"""
+        """依次拉取每条笔记的详情。
+
+        单条失败时把原因写进 ``note.detail_error`` 并继续，由调用方决定跳过该条，
+        避免产出一堆「标题正确、正文为空」的假笔记。
+        """
         total = len(notes)
         for idx, note in enumerate(notes, start=1):
             try:
                 self.fetch_note_detail(note)
             except HuaweiCloudError as exc:
-                logger.warning("拉取笔记 %s 详情失败：%s", note.guid, exc)
+                note.detail_error = str(exc)
+                logger.error("拉取笔记 %s 详情失败：%s", note.guid, exc)
             logger.info("[%d/%d] %s", idx, total, note.display_title)
             yield note
             self._sleep()
@@ -334,32 +434,75 @@ class HuaweiCloudClient:
     }
 
     def download_attachment(self, att: Attachment, dest_path: str) -> bool:
-        """下载单个附件到指定路径，成功返回 True。"""
+        """下载单个附件到指定路径，成功返回 True。
+
+        对连接异常与 429/5xx 做有限次退避重试；403 视为凭证问题，不重试。
+        写文件失败时清理半截文件，避免留下损坏的图片。
+        """
         if not att.downloadable:
             return False
         url = self._download_url(att)
-        headers = dict(self._DOWNLOAD_HEADERS)
-        headers["x-hw-trace-id"] = self._trace_id()
-        try:
-            resp = self.session.get(
-                url, headers=headers, timeout=self.timeout, stream=True
-            )
-            resp.raise_for_status()
-        except requests.HTTPError as exc:
-            if resp is not None and resp.status_code == 403:
-                self._warn_403_once()
-            else:
+        last_error: Any = None
+
+        for attempt in range(1, self.MAX_RETRIES + 1):
+            resp = None
+            headers = dict(self._DOWNLOAD_HEADERS)
+            headers["x-hw-trace-id"] = self._trace_id()
+            try:
+                resp = self.session.get(
+                    url, headers=headers, timeout=self.timeout, stream=True
+                )
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                last_error = exc
+            except requests.RequestException as exc:
                 logger.warning("下载附件 %s 失败：%s", att.name, exc)
-            return False
-        except requests.RequestException as exc:
-            logger.warning("下载附件 %s 失败：%s", att.name, exc)
-            return False
-        with open(dest_path, "wb") as fh:
-            for chunk in resp.iter_content(chunk_size=8192):
-                if chunk:
-                    fh.write(chunk)
-        att.local_path = dest_path
-        return True
+                return False
+            else:
+                status = resp.status_code
+                if status == 403:
+                    resp.close()
+                    self._warn_403_once()
+                    return False
+                if status in self.RETRY_STATUS:
+                    last_error = f"HTTP {status}"
+                    resp.close()
+                elif status >= 400:
+                    logger.warning("下载附件 %s 失败：HTTP %s", att.name, status)
+                    resp.close()
+                    return False
+                else:
+                    try:
+                        with open(dest_path, "wb") as fh:
+                            for chunk in resp.iter_content(chunk_size=8192):
+                                if chunk:
+                                    fh.write(chunk)
+                    except OSError as exc:
+                        logger.warning("写入附件 %s 失败：%s", att.name, exc)
+                        self._remove_partial(dest_path)
+                        return False
+                    finally:
+                        resp.close()
+                    att.local_path = dest_path
+                    return True
+
+            if attempt < self.MAX_RETRIES:
+                delay = self._retry_delay(resp, attempt)
+                logger.warning(
+                    "下载附件 %s 失败（%s），%.0fs 后重试（%d/%d）。",
+                    att.name, last_error, delay, attempt, self.MAX_RETRIES,
+                )
+                time.sleep(delay)
+
+        logger.warning("下载附件 %s 失败，已重试 %d 次：%s", att.name, self.MAX_RETRIES, last_error)
+        return False
+
+    @staticmethod
+    def _remove_partial(path: str) -> None:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
 
     _warned_403 = False
 

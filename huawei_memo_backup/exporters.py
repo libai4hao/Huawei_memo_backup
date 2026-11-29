@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import itertools
 import json
@@ -15,7 +16,7 @@ import re
 from datetime import datetime
 from typing import Optional
 
-from .models import Attachment, Note, Todo
+from .models import Attachment, Note, Todo, guard_reserved_name
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,9 @@ SUPPORTED_FORMATS = ("json", "txt", "md", "html", "pdf")
 
 _INVALID_DIR_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
 _TODO_FILENAME = "待办清单"
+
+# Windows 默认 260 字符路径上限（LongPathsEnabled=0 时生效），留一点余量
+MAX_PATH_BUDGET = 250
 
 
 def _fmt_time(dt: Optional[datetime]) -> str:
@@ -92,17 +96,30 @@ def _safe_dirname(name: str) -> str:
     """把分类名清洗成安全的文件夹名，空则归入「未分类」。"""
     cleaned = _INVALID_DIR_CHARS.sub("_", name or "").strip().strip(".")
     cleaned = re.sub(r"\s+", " ", cleaned)
-    return cleaned or "未分类"
+    # 分类名来自华为标签，长度不受控，截断避免整体路径超限
+    cleaned = cleaned[:40].rstrip()
+    return guard_reserved_name(cleaned or "未分类")
+
+
+def _fit_base(directory: str, base: str, suffix: str, ext: str) -> str:
+    """按总路径预算裁剪文件名主干；目录本身过长时用短哈希兜底。"""
+    allowed = MAX_PATH_BUDGET - (len(directory) + 1 + len(suffix) + len(ext) + 1)
+    if allowed >= len(base):
+        return base
+    if allowed < 8:
+        digest = hashlib.sha1(base.encode("utf-8")).hexdigest()[:6]
+        return f"{base[:2]}{digest}"
+    return base[:allowed].rstrip()
 
 
 def _unique_path(directory: str, base: str, ext: str) -> str:
+    """在目录下取一个未被占用的路径（重跑时自动加 _2、_3，不覆盖旧快照）。"""
     os.makedirs(directory, exist_ok=True)
-    candidate = os.path.join(directory, f"{base}.{ext}")
-    if not os.path.exists(candidate):
-        return candidate
-    i = 2
+    i = 1
     while True:
-        candidate = os.path.join(directory, f"{base}_{i}.{ext}")
+        suffix = "" if i == 1 else f"_{i}"
+        name = _fit_base(directory, base, suffix, ext)
+        candidate = os.path.join(directory, f"{name}{suffix}.{ext}")
         if not os.path.exists(candidate):
             return candidate
         i += 1
@@ -137,7 +154,7 @@ class JsonExporter(BaseExporter):
     name = "json"
 
     def export(self, notes: list[Note], todos: list[Todo]) -> list[str]:
-        path = os.path.join(self._subdir("json"), "notes.json")
+        path = _unique_path(self._subdir("json"), "notes", "json")
         payload = {
             "exported_at": datetime.now().isoformat(),
             "note_count": len(notes),
@@ -337,7 +354,7 @@ class HtmlExporter(BaseExporter):
             f'<div id="noteList">{"".join(blocks)}</div>'
             f"{self._NOTE_SORT_JS}"
         )
-        notes_path = os.path.join(out_dir, "notes.html")
+        notes_path = _unique_path(out_dir, "notes", "html")
         with open(notes_path, "w", encoding="utf-8") as fh:
             fh.write(self._document("华为备忘录", notes_body))
         paths.append(notes_path)
@@ -348,7 +365,7 @@ class HtmlExporter(BaseExporter):
                 f"{self._render_todos(todos)}"
                 f"{self._TODO_SORT_JS}"
             )
-            todo_path = os.path.join(out_dir, f"{_TODO_FILENAME}.html")
+            todo_path = _unique_path(out_dir, _TODO_FILENAME, "html")
             with open(todo_path, "w", encoding="utf-8") as fh:
                 fh.write(self._document("待办清单", todo_body))
             paths.append(todo_path)
@@ -454,9 +471,9 @@ class PdfExporter(BaseExporter):
                     self.canv.bookmarkPage(key)
                     self.canv.addOutlineEntry(text, key, level=0, closed=False)
 
-        def new_doc(filename: str, doc_title: str, cls=SimpleDocTemplate):
+        def new_doc(path: str, doc_title: str, cls=SimpleDocTemplate):
             return cls(
-                os.path.join(out_dir, filename), pagesize=A4,
+                path, pagesize=A4,
                 leftMargin=18 * mm, rightMargin=18 * mm,
                 topMargin=18 * mm, bottomMargin=18 * mm,
                 title=doc_title,
@@ -464,7 +481,8 @@ class PdfExporter(BaseExporter):
 
         paths: list[str] = []
 
-        notes_doc = new_doc("notes.pdf", "华为备忘录", cls=_BookmarkDoc)
+        notes_path = _unique_path(out_dir, "notes", "pdf")
+        notes_doc = new_doc(notes_path, "华为备忘录", cls=_BookmarkDoc)
         max_w = notes_doc.width
         story = [Paragraph(self._mixed("华为备忘录"), head_style), Spacer(1, 8)]
         # 按修改时间倒序
@@ -494,17 +512,18 @@ class PdfExporter(BaseExporter):
                         story.append(Paragraph(body, body_style))
             story.append(Spacer(1, 14))
         notes_doc.build(story)
-        paths.append(os.path.join(out_dir, "notes.pdf"))
+        paths.append(notes_path)
 
         if todos:
-            todo_doc = new_doc(f"{_TODO_FILENAME}.pdf", "待办清单")
+            todo_path = _unique_path(out_dir, _TODO_FILENAME, "pdf")
+            todo_doc = new_doc(todo_path, "待办清单")
             todo_story = [Paragraph(self._mixed("待办清单"), head_style), Spacer(1, 8)]
             for t in todos:
                 mark = "[x]" if t.completed else "[  ]"
                 extra = f"　（提醒：{_fmt_time(t.reminder_dt)}）" if t.reminder_dt else ""
                 todo_story.append(Paragraph(self._mixed(f"{mark} {t.body}{extra}"), body_style))
             todo_doc.build(todo_story)
-            paths.append(os.path.join(out_dir, f"{_TODO_FILENAME}.pdf"))
+            paths.append(todo_path)
 
         return paths
 

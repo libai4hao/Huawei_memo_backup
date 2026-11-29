@@ -14,15 +14,12 @@
 from __future__ import annotations
 
 import html
-import logging
 import os
 import re
 
 from bs4 import BeautifulSoup
 
 from .models import Attachment, Note
-
-logger = logging.getLogger(__name__)
 
 
 def _basename(path: str) -> str:
@@ -96,21 +93,26 @@ def parse_note(note: Note) -> Note:
             if txt.strip():
                 blocks.append(("text", txt))
 
-    # 合并相邻文本块，生成纯文本
-    text_parts: list[str] = []
+    # 合并相邻文本块（导出器按块渲染），同时拼出纯文本
     merged: list[tuple[str, object]] = []
+    chunks: list[str] = []
     for kind, value in blocks:
         if kind == "text":
-            text_parts.append(str(value))
+            text = str(value)
+            chunks.append(text)
             if merged and merged[-1][0] == "text":
-                merged[-1] = ("text", str(merged[-1][1]) + str(value))
+                merged[-1] = ("text", str(merged[-1][1]) + text)
             else:
-                merged.append(("text", str(value)))
+                merged.append(("text", text))
         else:
             att = value  # Attachment
-            text_parts.append(f"[图片: {att.name}]")  # type: ignore[union-attr]
+            # 图片标记单独占一行：只在上一段末尾没有换行时补一个，
+            # 避免正文尾部 <br> 与拼接分隔符叠加成多余空行
+            if chunks and not chunks[-1].endswith("\n"):
+                chunks.append("\n")
+            chunks.append(f"[图片: {att.name}]\n")  # type: ignore[union-attr]
             merged.append((kind, value))
 
     note.content_blocks = merged
-    note.text_content = _normalize_whitespace("\n".join(text_parts))
+    note.text_content = _normalize_whitespace("".join(chunks))
     return note
