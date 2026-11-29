@@ -62,9 +62,8 @@ class TestUniquePath(unittest.TestCase):
             self.assertLessEqual(len(path), MAX_PATH_BUDGET)
 
     def test_long_directory_uses_hash(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            deep = os.path.join(tmp, "d" * 200)
-            self.assertLessEqual(len(exporters._fit_base(deep, "标题" * 40, "", "md")), 8)
+        # _fit_base 只看目录字符串长度，不访问磁盘，因此用合成路径即可跨平台稳定
+        self.assertLessEqual(len(exporters._fit_base("x" * 240, "标题" * 40, "", "md")), 8)
 
 
 class TestFormats(unittest.TestCase):
