@@ -42,6 +42,16 @@ class FakeResponse:
         self.closed = True
 
 
+class BrokenStreamResponse(FakeResponse):
+    """先吐一部分内容，再模拟连接中断（ChunkedEncodingError）。"""
+
+    def __init__(self, body=b"12"):
+        super().__init__(200, body)
+    def iter_content(self, chunk_size=8192):
+        yield self._body
+        raise requests.exceptions.ChunkedEncodingError("connection broken")
+
+
 class FakeSession:
     def __init__(self, plan):
         self.plan = list(plan)
@@ -171,9 +181,38 @@ class TestDownload(ClientTestBase):
 
     def test_write_failure_leaves_no_file(self):
         client = make_client([FakeResponse(200, b"12345")])
-        dest = os.path.join(tempfile.gettempdir(), "no-such-dir-hmb", "a.jpg")
-        self.assertFalse(client.download_attachment(self._attachment(), dest))
-        self.assertFalse(os.path.exists(dest))
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = os.path.join(tmp, "blocker")
+            open(blocker, "w").close()
+            dest = os.path.join(blocker, "a.jpg")  # 父路径是文件，必然创建/写入失败
+            self.assertFalse(client.download_attachment(self._attachment(), dest))
+            self.assertFalse(os.path.exists(dest))
+
+    def test_stream_interruption_retries_whole_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "a.jpg")
+            client = make_client([BrokenStreamResponse(), FakeResponse(200, b"12345")])
+            self.assertTrue(client.download_attachment(self._attachment(), dest))
+            self.assertEqual(read_bytes(dest), b"12345")
+            self.assertEqual(client.session.calls, 2, "流中断后应重新发起下载")
+            self.assertFalse(os.path.exists(dest + ".part"), "不应留下 .part 临时文件")
+
+    def test_hash_mismatch_is_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "a.jpg")
+            att = self._attachment()
+            att.hash = "0" * 64  # 与内容不符的 sha256
+            client = make_client([FakeResponse(200, b"12345")] * 3)
+            self.assertFalse(client.download_attachment(att, dest))
+            self.assertFalse(os.path.exists(dest))
+            self.assertIn("哈希", client.last_download_error)
+
+    def test_reported_error_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "a.jpg")
+            client = make_client([FakeResponse(404)])
+            self.assertFalse(client.download_attachment(self._attachment(), dest))
+            self.assertIn("404", client.last_download_error)
 
     def test_not_downloadable(self):
         client = make_client([])

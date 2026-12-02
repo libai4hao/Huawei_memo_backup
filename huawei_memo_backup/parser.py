@@ -13,13 +13,12 @@
 
 from __future__ import annotations
 
-import html
 import os
 import re
 
 from bs4 import BeautifulSoup
 
-from .models import Attachment, Note
+from .models import Attachment, ContentBlock, Note
 
 
 def _basename(path: str) -> str:
@@ -48,11 +47,14 @@ def _match_attachment(filename: str, note: Note) -> Attachment | None:
 
 
 def _element_text(el) -> str:
-    """把一个 Text element 转为纯文本，保留换行。"""
+    """把一个 Text element 转为纯文本，保留换行。
+
+    字符实体由 BeautifulSoup 解析时解码一次即可；这里再做 unescape 会把
+    ``&amp;lt;`` 这类文本二次解码成标签字符，造成原始文字丢失。
+    """
     for br in el.find_all("br"):
         br.replace_with("\n")
-    text = el.get_text()
-    return html.unescape(text)
+    return el.get_text()
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -64,16 +66,17 @@ def _normalize_whitespace(text: str) -> str:
 
 def parse_note(note: Note) -> Note:
     """解析 note.html_content，填充 content_blocks 与 text_content。"""
-    blocks: list[tuple[str, object]] = []
+    blocks: list[ContentBlock] = []
     raw = note.html_content or ""
 
     if raw.strip():
-        soup = BeautifulSoup(html.unescape(raw), "html.parser")
+        # 不预先 html.unescape：正文里的 &lt;B&gt; 必须先当文本，不能先变成标签
+        soup = BeautifulSoup(raw, "html.parser")
         elements = soup.find_all("element")
 
         if elements:
             for el in elements:
-                etype = (el.get("type") or "").lower()
+                etype = str(el.get("type") or "").lower()
                 if etype == "attachment":
                     filename = _basename(el.get_text())
                     att = _match_attachment(filename, note)
@@ -94,7 +97,7 @@ def parse_note(note: Note) -> Note:
                 blocks.append(("text", txt))
 
     # 合并相邻文本块（导出器按块渲染），同时拼出纯文本
-    merged: list[tuple[str, object]] = []
+    merged: list[ContentBlock] = []
     chunks: list[str] = []
     for kind, value in blocks:
         if kind == "text":
@@ -105,13 +108,15 @@ def parse_note(note: Note) -> Note:
             else:
                 merged.append(("text", text))
         else:
-            att = value  # Attachment
+            att = value if isinstance(value, Attachment) else None
+            if att is None:
+                continue
             # 图片标记单独占一行：只在上一段末尾没有换行时补一个，
             # 避免正文尾部 <br> 与拼接分隔符叠加成多余空行
             if chunks and not chunks[-1].endswith("\n"):
                 chunks.append("\n")
-            chunks.append(f"[图片: {att.name}]\n")  # type: ignore[union-attr]
-            merged.append((kind, value))
+            chunks.append(f"[图片: {att.name}]\n")
+            merged.append((kind, att))
 
     note.content_blocks = merged
     note.text_content = _normalize_whitespace("".join(chunks))

@@ -18,6 +18,7 @@ from huawei_memo_backup.exporters import (
     get_exporter,
 )
 from huawei_memo_backup.models import Attachment, Note, Todo
+from huawei_memo_backup.report import Manifest
 
 from .helpers import read_text, write_bytes
 
@@ -59,11 +60,22 @@ class TestUniquePath(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             deep = os.path.join(tmp, "d" * 80)
             path = _unique_path(deep, "标" * 120, "md")
-            self.assertLessEqual(len(path), MAX_PATH_BUDGET)
+            self.assertLessEqual(len(os.path.abspath(path)), MAX_PATH_BUDGET)
 
-    def test_long_directory_uses_hash(self):
-        # _fit_base 只看目录字符串长度，不访问磁盘，因此用合成路径即可跨平台稳定
-        self.assertLessEqual(len(exporters._fit_base("x" * 240, "标题" * 40, "", "md")), 8)
+    def test_absolute_path_out_of_budget_raises_clearly(self):
+        # 预算按绝对路径算：目录本身已超预算时必须明确报错，而不是继续截文件名
+        base = tempfile.gettempdir()
+        too_deep = os.path.join(base, "x" * max(80, 320 - len(base)))
+        with self.assertRaises(exporters.ExportPathError):
+            exporters._fit_base(too_deep, "标题", "", "md")
+
+    def test_tight_budget_uses_hash_name(self):
+        base = tempfile.gettempdir()
+        tight = os.path.join(base, "x" * max(10, 243 - len(base)))
+        name = exporters._fit_base(tight, "很长的中文标题" * 5, "", "md")
+        self.assertLessEqual(len(name), 8)
+        full = os.path.join(tight, f"{name}.md")
+        self.assertLessEqual(len(os.path.abspath(full)), MAX_PATH_BUDGET)
 
 
 class TestFormats(unittest.TestCase):
@@ -113,6 +125,18 @@ class TestFormats(unittest.TestCase):
         self.assertEqual(payload["todo_count"], 1)
         self.assertIn("detail_error", payload["notes"][0])
         self.assertIsNotNone(payload["todos"][0]["due_readable"])
+        self.assertNotIn("raw_summary", payload["notes"][0], "默认不导出原始字段")
+
+    def test_json_include_raw(self):
+        self.note.raw_summary = {"item": {"x": 1}}
+        self.note.raw_detail = {"content": {"html_content": "<note/>"}}
+        todo = Todo(guid="t1", body="交报告", raw={"mBody": "交报告"})
+        payload = json.loads(
+            read_text(JsonExporter(self.tmp, include_raw=True).export([self.note], [todo])[0])
+        )
+        self.assertEqual(payload["notes"][0]["raw_summary"], {"item": {"x": 1}})
+        self.assertIn("raw_detail", payload["notes"][0])
+        self.assertEqual(payload["todos"][0]["raw"], {"mBody": "交报告"})
 
     def test_rerun_creates_new_snapshot(self):
         for exporter_cls in (MarkdownExporter, HtmlExporter, JsonExporter):
@@ -145,6 +169,37 @@ class TestFormats(unittest.TestCase):
         ref = read_text(path).split("](")[1].split(")")[0]
         self.assertEqual(ref, "../../attachments/p1.jpg")
         self.assertTrue(os.path.exists(os.path.normpath(os.path.join(os.path.dirname(path), ref))))
+
+
+class TestManifestReuse(unittest.TestCase):
+    def test_same_note_reuses_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Manifest(tmp)
+            exporter = MarkdownExporter(tmp, manifest=manifest)
+            first = exporter.export([_note()], [])[0]
+            second = exporter.export([_note()], [])[0]
+            self.assertEqual(first, second)
+            self.assertEqual(len(os.listdir(os.path.join(tmp, "md", "工作"))), 1)
+
+    def test_renamed_note_gets_new_path_old_file_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Manifest(tmp)
+            exporter = MarkdownExporter(tmp, manifest=manifest)
+            first = exporter.export([_note(title="旧标题")], [])[0]
+            second = exporter.export([_note(title="新标题")], [])[0]
+            self.assertNotEqual(first, second)
+            self.assertTrue(os.path.exists(first), "改名不应删除旧文件")
+            self.assertTrue(os.path.exists(second))
+
+    def test_foreign_file_still_gets_suffix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            note_dir = os.path.join(tmp, "md", "工作")
+            write_bytes(os.path.join(note_dir, "示例笔记.md"), b"user content")
+            path = MarkdownExporter(tmp).export([_note()], [])[0]
+            self.assertTrue(path.endswith("示例笔记_2.md"))
+            self.assertEqual(
+                read_text(os.path.join(note_dir, "示例笔记.md")), "user content"
+            )
 
 
 if __name__ == "__main__":

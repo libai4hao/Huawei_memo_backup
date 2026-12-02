@@ -59,7 +59,7 @@ def _to_datetime(ts: Optional[int]) -> Optional[datetime]:
         return None
     # 大于 10^12 视为毫秒级时间戳
     if value > 1_000_000_000_000:
-        value = value / 1000
+        value = value // 1000
     try:
         return datetime.fromtimestamp(value)
     except (OverflowError, OSError, ValueError):
@@ -150,9 +150,13 @@ class Note:
             base = base[:max_len].rstrip()
         return guard_reserved_name(base or "无标题")
 
-    def to_dict(self) -> dict[str, Any]:
-        """转成可 JSON 序列化的字典。"""
-        return {
+    def to_dict(self, include_raw: bool = False) -> dict[str, Any]:
+        """转成可 JSON 序列化的字典。
+
+        ``include_raw`` 为真时附带 ``raw_summary`` / ``raw_detail``（接口原始响应），
+        用于排查接口变更；默认关闭，避免备份文件体积和敏感字段无谓膨胀。
+        """
+        data: dict[str, Any] = {
             "guid": self.guid,
             "kind": self.kind,
             "note_guid": self.note_guid,
@@ -180,6 +184,10 @@ class Note:
                 for a in self.attachments
             ],
         }
+        if include_raw:
+            data["raw_summary"] = self.raw_summary
+            data["raw_detail"] = self.raw_detail
+        return data
 
 
 @dataclass
@@ -208,8 +216,8 @@ class Todo:
     def due_dt(self) -> Optional[datetime]:
         return _to_datetime(self.due_date)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, include_raw: bool = False) -> dict[str, Any]:
+        data: dict[str, Any] = {
             "guid": self.guid,
             "body": self.body,
             "completed": self.completed,
@@ -221,3 +229,6 @@ class Todo:
             "reminder_time": self.reminder_time,
             "reminder_readable": self.reminder_dt.isoformat() if self.reminder_dt else None,
         }
+        if include_raw:
+            data["raw"] = self.raw
+        return data

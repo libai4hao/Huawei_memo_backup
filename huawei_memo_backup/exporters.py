@@ -16,7 +16,8 @@ import re
 from datetime import datetime
 from typing import Optional
 
-from .models import Note, Todo, guard_reserved_name
+from .models import Attachment, Note, Todo, guard_reserved_name
+from .report import Manifest
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,14 @@ _TODO_FILENAME = "待办清单"
 
 # Windows 默认 260 字符路径上限（LongPathsEnabled=0 时生效），留一点余量
 MAX_PATH_BUDGET = 250
+# 预算被压到这么短时改用纯哈希名，避免产生无意义的一两个字符
+MIN_READABLE = 8
+
+_warned_truncate = False
+
+
+class ExportPathError(RuntimeError):
+    """输出目录本身太长，任何文件名都放不进路径预算。"""
 
 
 def _fmt_time(dt: Optional[datetime]) -> str:
@@ -112,14 +121,29 @@ def _safe_dirname(name: str) -> str:
 
 
 def _fit_base(directory: str, base: str, suffix: str, ext: str) -> str:
-    """按总路径预算裁剪文件名主干；目录本身过长时用短哈希兜底。"""
-    allowed = MAX_PATH_BUDGET - (len(directory) + 1 + len(suffix) + len(ext) + 1)
-    if allowed >= len(base):
+    """按总路径预算裁剪文件名主干。
+
+    预算按**绝对路径**计算：CLI 默认用相对目录 ``output``，只看相对字符串会漏掉
+    当前工作目录的长度，写盘时才会撞上 260 上限。目录本身已超预算时抛出
+    :class:`ExportPathError`，不再静默返回一个照样超长的名字。
+    """
+    global _warned_truncate
+    full_dir = os.path.abspath(directory)
+    allowed = MAX_PATH_BUDGET - (len(full_dir) + 1 + len(suffix) + len(ext) + 1)
+    if allowed < 1:
+        raise ExportPathError(
+            f"输出目录过长，无法在 {MAX_PATH_BUDGET} 字符预算内生成文件名："
+            f"{full_dir}（{len(full_dir)} 字符）。请改用更短的输出目录。"
+        )
+    if len(base) <= allowed:
         return base
-    if allowed < 8:
-        digest = hashlib.sha1(base.encode("utf-8")).hexdigest()[:6]
-        return f"{base[:2]}{digest}"
-    return base[:allowed].rstrip()
+    if allowed < MIN_READABLE:
+        # 只剩几个字符：与其截出「会…」这类无意义前缀，不如用定长哈希
+        return hashlib.sha1(base.encode("utf-8"), usedforsecurity=False).hexdigest()[:allowed]
+    if not _warned_truncate:
+        _warned_truncate = True
+        logger.warning("输出路径接近 Windows 上限，部分文件名已截断（目录 %d 字符）。", len(full_dir))
+    return base[:allowed].rstrip() or base[:allowed]
 
 
 def _unique_path(directory: str, base: str, ext: str) -> str:
@@ -136,12 +160,17 @@ def _unique_path(directory: str, base: str, ext: str) -> str:
 
 
 class BaseExporter:
-    """导出器基类。``output_dir`` 为根输出目录，各导出器在其下建立自己的子目录。"""
+    """导出器基类。``output_dir`` 为根输出目录，各导出器在其下建立自己的子目录。
+
+    ``manifest`` 有值时，同一 ``key``（格式 + 笔记 guid）会复用上次的路径并覆盖写入，
+    不再产生 ``_2`` / ``_3`` 的副本。
+    """
 
     name = ""
 
-    def __init__(self, output_dir: str) -> None:
+    def __init__(self, output_dir: str, manifest: Optional[Manifest] = None) -> None:
         self.root = output_dir
+        self.manifest = manifest
         os.makedirs(output_dir, exist_ok=True)
 
     def export(self, notes: list[Note], todos: list[Todo]) -> list[str]:
@@ -152,6 +181,34 @@ class BaseExporter:
         os.makedirs(path, exist_ok=True)
         return path
 
+    def _path(self, key: str, directory: str, base: str, ext: str) -> str:
+        """取本条数据的输出路径：上次写过就原地覆盖，否则分配一个新名字。"""
+        os.makedirs(directory, exist_ok=True)
+        candidate = os.path.join(directory, f"{_fit_base(directory, base, '', ext)}.{ext}")
+        previous = self.manifest.get(key) if self.manifest else None
+        if previous and self.manifest is not None:
+            if self.manifest.absolute(previous) == os.path.normcase(os.path.abspath(candidate)):
+                path = candidate
+            else:
+                # 标题/分类改过名：写到新路径，旧文件保持原样（不删用户数据）
+                path = _unique_path(directory, base, ext)
+        else:
+            path = _unique_path(directory, base, ext)
+        if self.manifest is not None:
+            self.manifest.set(key, os.path.relpath(path, self.root))
+        return path
+
+    @staticmethod
+    def _note_key(fmt: str, note: Note) -> str:
+        """清单键：优先 guid，没有 guid 时用标题+创建时间哈希（保证稳定）。"""
+        if note.guid:
+            return f"{fmt}:{note.guid}"
+        digest = hashlib.sha1(
+            f"{note.display_title}|{note.created}".encode("utf-8"),
+            usedforsecurity=False,
+        ).hexdigest()[:12]
+        return f"{fmt}:noid-{digest}"
+
     @staticmethod
     def _rel(target_path: str, from_dir: str) -> str:
         """计算 target_path 相对 from_dir 的路径（附件统一在 <root>/attachments）。"""
@@ -159,18 +216,28 @@ class BaseExporter:
 
 
 class JsonExporter(BaseExporter):
-    """导出为单个 JSON 文件（含笔记、待办、原始字段）。"""
+    """导出为单个 JSON 文件（含笔记、待办；``include_raw`` 打开时带原始字段）。"""
 
     name = "json"
 
+    def __init__(
+        self,
+        output_dir: str,
+        include_raw: bool = False,
+        manifest: Optional[Manifest] = None,
+    ) -> None:
+        super().__init__(output_dir, manifest)
+        self.include_raw = include_raw
+
     def export(self, notes: list[Note], todos: list[Todo]) -> list[str]:
-        path = _unique_path(self._subdir("json"), "notes", "json")
+        path = self._path("json:__bundle__", self._subdir("json"), "notes", "json")
         payload = {
             "exported_at": datetime.now().isoformat(),
             "note_count": len(notes),
             "todo_count": len(todos),
-            "notes": [n.to_dict() for n in notes],
-            "todos": [t.to_dict() for t in todos],
+            "include_raw": self.include_raw,
+            "notes": [n.to_dict(include_raw=self.include_raw) for n in notes],
+            "todos": [t.to_dict(include_raw=self.include_raw) for t in todos],
         }
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
@@ -187,7 +254,7 @@ class TxtExporter(BaseExporter):
         paths: list[str] = []
         for note in notes:
             note_dir = os.path.join(base, _safe_dirname(note.folder))
-            path = _unique_path(note_dir, note.safe_filename(), "txt")
+            path = self._path(self._note_key("txt", note), note_dir, note.safe_filename(), "txt")
             lines = [
                 note.display_title,
                 "=" * 40,
@@ -198,7 +265,7 @@ class TxtExporter(BaseExporter):
                 lines.append(f"分类：{note.folder}")
             lines.append("")
             for kind, value in note.content_blocks or [("text", note.text_content)]:
-                if kind == "image":
+                if kind == "image" and isinstance(value, Attachment):
                     lines.append(f"[图片: {value.name}]")
                 else:
                     lines.append(str(value))
@@ -212,7 +279,7 @@ class TxtExporter(BaseExporter):
         return paths
 
     def _export_todos(self, todos: list[Todo], base: str) -> str:
-        path = _unique_path(base, _TODO_FILENAME, "txt")
+        path = self._path("txt:__todos__", base, _TODO_FILENAME, "txt")
         lines = ["待办清单", "=" * 40, ""]
         for t in todos:
             mark = "[x]" if t.completed else "[ ]"
@@ -234,7 +301,7 @@ class MarkdownExporter(BaseExporter):
         paths: list[str] = []
         for note in notes:
             note_dir = os.path.join(base, _safe_dirname(note.folder))
-            path = _unique_path(note_dir, note.safe_filename(), "md")
+            path = self._path(self._note_key("md", note), note_dir, note.safe_filename(), "md")
             parts = [f"# {note.display_title}", ""]
             meta = f"> 创建：{_fmt_time(note.created_dt)}　|　修改：{_fmt_time(note.modified_dt)}"
             if note.folder:
@@ -242,7 +309,7 @@ class MarkdownExporter(BaseExporter):
             parts.append(meta)
             parts.append("")
             for kind, value in note.content_blocks or [("text", note.text_content)]:
-                if kind == "image":
+                if kind == "image" and isinstance(value, Attachment):
                     if value.local_path:
                         parts.append(f"![{value.name}]({self._rel(value.local_path, note_dir)})")
                     else:
@@ -260,7 +327,7 @@ class MarkdownExporter(BaseExporter):
         return paths
 
     def _export_todos(self, todos: list[Todo], base: str) -> str:
-        path = _unique_path(base, _TODO_FILENAME, "md")
+        path = self._path("md:__todos__", base, _TODO_FILENAME, "md")
         parts = ["# 待办清单", ""]
         for t in todos:
             mark = "x" if t.completed else " "
@@ -365,7 +432,7 @@ class HtmlExporter(BaseExporter):
             f'<div id="noteList">{"".join(blocks)}</div>'
             f"{self._NOTE_SORT_JS}"
         )
-        notes_path = _unique_path(out_dir, "notes", "html")
+        notes_path = self._path("html:__notes__", out_dir, "notes", "html")
         with open(notes_path, "w", encoding="utf-8") as fh:
             fh.write(self._document("华为备忘录", notes_body))
         paths.append(notes_path)
@@ -376,7 +443,7 @@ class HtmlExporter(BaseExporter):
                 f"{self._render_todos(todos)}"
                 f"{self._TODO_SORT_JS}"
             )
-            todo_path = _unique_path(out_dir, _TODO_FILENAME, "html")
+            todo_path = self._path("html:__todos__", out_dir, _TODO_FILENAME, "html")
             with open(todo_path, "w", encoding="utf-8") as fh:
                 fh.write(self._document("待办清单", todo_body))
             paths.append(todo_path)
@@ -405,7 +472,7 @@ class HtmlExporter(BaseExporter):
             meta += f"　|　分类：{html.escape(note.folder)}"
         content_parts: list[str] = []
         for kind, value in note.content_blocks or [("text", note.text_content)]:
-            if kind == "image":
+            if kind == "image" and isinstance(value, Attachment):
                 if value.local_path:
                     content_parts.append(
                         f'<img src="{html.escape(self._rel(value.local_path, out_dir))}" alt="{html.escape(value.name)}">'
@@ -446,8 +513,13 @@ class PdfExporter(BaseExporter):
 
     name = "pdf"
 
-    def __init__(self, output_dir: str, font: str = "") -> None:
-        super().__init__(output_dir)
+    def __init__(
+        self,
+        output_dir: str,
+        font: str = "",
+        manifest: Optional[Manifest] = None,
+    ) -> None:
+        super().__init__(output_dir, manifest)
         self.font = font
 
     def export(self, notes: list[Note], todos: list[Todo]) -> list[str]:
@@ -493,7 +565,7 @@ class PdfExporter(BaseExporter):
 
         paths: list[str] = []
 
-        notes_path = _unique_path(out_dir, "notes", "pdf")
+        notes_path = self._path("pdf:__notes__", out_dir, "notes", "pdf")
         notes_doc = new_doc(notes_path, "华为备忘录", cls=_BookmarkDoc)
         max_w = notes_doc.width
         story = [Paragraph(self._mixed("华为备忘录"), head_style), Spacer(1, 8)]
@@ -508,7 +580,7 @@ class PdfExporter(BaseExporter):
                 meta += f" | 分类：{note.folder}"
             story.append(Paragraph(self._mixed(meta), meta_style))
             for kind, value in note.content_blocks or [("text", note.text_content)]:
-                if kind == "image" and value.local_path and os.path.exists(value.local_path):
+                if kind == "image" and isinstance(value, Attachment) and value.local_path and os.path.exists(value.local_path):
                     try:
                         img = self._fit_image(Image, utils, value.local_path, max_w)
                         if img:
@@ -516,7 +588,7 @@ class PdfExporter(BaseExporter):
                             story.append(Spacer(1, 4))
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("PDF 插入图片失败 %s：%s", value.local_path, exc)
-                elif kind == "image":
+                elif kind == "image" and isinstance(value, Attachment):
                     story.append(Paragraph(self._mixed(f"[图片: {value.name}]"), meta_style))
                 else:
                     body = self._mixed(str(value)).replace("\n", "<br/>")
@@ -527,7 +599,7 @@ class PdfExporter(BaseExporter):
         paths.append(notes_path)
 
         if todos:
-            todo_path = _unique_path(out_dir, _TODO_FILENAME, "pdf")
+            todo_path = self._path("pdf:__todos__", out_dir, _TODO_FILENAME, "pdf")
             todo_doc = new_doc(todo_path, "待办清单")
             todo_story = [Paragraph(self._mixed("待办清单"), head_style), Spacer(1, 8)]
             for t in todos:
@@ -590,23 +662,32 @@ class PdfExporter(BaseExporter):
         for cid in ("STSong-Light", "STSongStd-Light"):
             try:
                 pdfmetrics.registerFont(UnicodeCIDFont(cid))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("注册内置中文字体 %s 失败：%s", cid, exc)
+            else:
                 return cid
-            except Exception:  # noqa: BLE001
-                continue
         logger.warning("未能注册中文字体，PDF 中文可能无法显示。")
         return "Helvetica"
 
 
-def get_exporter(fmt: str, output_dir: str, pdf_font: str = "") -> BaseExporter:
+def get_exporter(
+    fmt: str,
+    output_dir: str,
+    pdf_font: str = "",
+    include_raw: bool = False,
+    manifest: Optional[Manifest] = None,
+) -> BaseExporter:
     fmt = fmt.lower().strip()
     if fmt == "json":
-        return JsonExporter(output_dir)
+        return JsonExporter(output_dir, include_raw=include_raw, manifest=manifest)
     if fmt == "txt":
-        return TxtExporter(output_dir)
+        return TxtExporter(output_dir, manifest=manifest)
     if fmt == "md":
-        return MarkdownExporter(output_dir)
+        return MarkdownExporter(output_dir, manifest=manifest)
     if fmt == "html":
-        return HtmlExporter(output_dir)
+        return HtmlExporter(output_dir, manifest=manifest)
     if fmt == "pdf":
-        return PdfExporter(output_dir, font=pdf_font)
+        return PdfExporter(output_dir, font=pdf_font, manifest=manifest)
     raise ValueError(f"不支持的导出格式：{fmt}（支持：{', '.join(SUPPORTED_FORMATS)}）")
+
+
