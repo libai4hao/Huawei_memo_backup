@@ -13,10 +13,11 @@ Pure Python, minimal dependencies, works out of the box. Ideal for switching pho
 - 📥 Fetch **all notes + to-dos** from Huawei Cloud (title, body, created/modified time, category, favorite)
 - 🖼️ **Auto-downloads original images** and **preserves the original text/image order** inside each note
 - 🧩 Export to multiple formats, **freely selectable at export time**:
-  - `json` — structured data (notes + to-dos + categories, including raw fields) for further processing
+  - `json` — structured data (notes + to-dos + categories); add `--include-raw` to keep the raw API payloads for debugging API changes
   - `txt` / `md` — one file per note, **organized into folders by category**; each file's created/modified timestamps are **set to the note's original times**, so you can sort by time directly in your file manager
   - `html` — the notes page has **sort buttons (by created / modified time, ascending or descending)**, the to-do page can toggle the original order; images inlined
   - `pdf` — mixed text/images, **Times-Roman for English + a built-in CJK font for Chinese**; `notes.pdf` builds a bookmark outline from titles and is ordered by modified time (newest first)
+- ✅ **Verifiable completeness** — every run writes `backup-report.json` / `manifest.json` / `failed-items.json`, and exits with `3` (not `0`) whenever a note, attachment or format failed
 - 🔐 Authenticated via your browser login cookie; **all data is processed locally** and never uploaded to any third party
 
 ---
@@ -84,7 +85,8 @@ Copy `config.example.json` to `config.json` and fill in your cookie:
   "formats": ["json", "md", "html", "txt", "pdf"],
   "download_attachments": true,
   "request_interval": 0.5,
-  "pdf_font": ""
+  "pdf_font": "",
+  "include_raw": false
 }
 ```
 
@@ -107,6 +109,7 @@ python -m huawei_memo_backup --config config.json -y
 | `--no-todos` | Do not export to-dos |
 | `--interval` | Seconds between detail requests (default `0.5`) to avoid hammering the server |
 | `--pdf-font` | Custom CJK font for PDF (path to a TTF); uses the built-in font if omitted |
+| `--include-raw` | Keep the raw API payloads (`raw_summary` / `raw_detail`) in JSON; off by default |
 | `-y, --yes` | Non-interactive mode, no prompts |
 | `-v, --verbose` | Verbose debug logging |
 
@@ -118,8 +121,12 @@ You can also provide the cookie via the `HUAWEI_CLOUD_COOKIE` environment variab
 
 ```
 output/
+├── backup-report.json      # Statistics and completeness verdict for this run
+├── manifest.json           # Note/attachment -> local file index (reused on re-runs)
+├── failed-items.json       # Failure details: notes / attachments / exports / pagination
 ├── attachments/            # Downloaded original images/attachments (shared by all formats)
-│   └── some-note_a1b2c3d4_1.jpg
+│   ├── some-note_a1b2c3d4_1.jpg
+│   └── some-note_a1b2c3d4_1.jpg.meta.json   # asset/version/size/hash, decides whether to re-download
 ├── json/
 │   └── notes.json          # Structured data: notes + to-dos + categories (all together)
 ├── html/
@@ -139,8 +146,18 @@ output/
 - **json**: notes and to-dos are kept together in one file.
 - **html / pdf**: notes and to-dos are split into two separate files.
 - **md / txt**: each note is filed under `md/<category>/` or `txt/<category>/` based on its Huawei Notepad category; the to-do list sits at the root of `md/` and `txt/`.
-- **Repeated runs**: every run writes a new snapshot (`notes_2.html`, `some-note_2.md`, …) instead of overwriting, so an older good backup is never damaged by a bad run.
-- **failed-notes.txt**: appears at the output root only when some notes could not be fetched; those notes are skipped rather than exported with an empty body, and the CLI exits with code `3`.
+- **Repeated runs**: `manifest.json` remembers where each note was written last time, so an unchanged note is **overwritten in place** instead of piling up `some-note_2.md`; only a renamed note/category gets a new file, and the old one is kept.
+- **failed-notes.txt**: appears at the output root only when some notes could not be fetched; those notes are skipped rather than exported with an empty body, and are also listed in `failed-items.json`.
+- **Scope**: only notes in the list endpoint's `noteList` are backed up — **the recycle bin (`discardList`) is not included**.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Every requested backup task finished (`complete: true` in the report) |
+| `1` | Fatal error: API structure change, disk write failure, … |
+| `2` | Configuration/credential problem: missing or expired cookie, invalid config, missing cookie file |
+| `3` | Partial success: some notes/attachments/formats failed, or pagination could not be confirmed complete |
 
 ---
 
@@ -159,7 +176,9 @@ The tool calls Huawei Cloud's internal APIs (a login cookie is required):
 2. The detail endpoint returns the body `html_content` (an `<element type="Text"/Attachment">` structure where Chinese appears as `&#xxxxx;` numeric entities) plus attachment metadata.
 3. The parser rebuilds text/image order from the elements; images are downloaded via `/proxy/v1/download`.
 
-> These are Huawei's **undocumented** private APIs and may change at any time. If fetching fails, it's most likely an expired cookie or an API change. Try `-f json -v` first and inspect the raw fields (`raw_summary` / `raw_detail`) in `notes.json`.
+> These are Huawei's **undocumented** private APIs and may change at any time. If fetching fails, it's most likely an expired cookie or an API change. Try `-f json -v --include-raw` first and inspect the raw fields (`raw_summary` / `raw_detail`) in `notes.json`.
+>
+> Pagination: if the response carries `nextCursor` / `hasMore`-style fields, the tool keeps paging. When it hits the 200-page cap, or the response claims more data without giving a cursor, the report is marked `pagination.complete = false` and the CLI exits `3` — it never pretends the snapshot is complete.
 
 ---
 
@@ -169,7 +188,7 @@ The tool calls Huawei Cloud's internal APIs (a login cookie is required):
 - **No notes at all**: make sure Notepad cloud sync is enabled and finished on your phone, and you can see the notes on the web.
 - **Chinese not showing in PDF**: a built-in reportlab CJK font is used; if issues persist, pass `--pdf-font` with a local CJK TTF (e.g. `C:\Windows\Fonts\msyh.ttc` on Windows).
 - **Image download returns 403**: the login session has expired (image download goes through the stricter `/proxy` token service). Log in again on cloud.huawei.com and copy a fresh cookie.
-- **Some images didn't download**: handwritten/graffiti notes download their rendered `graffiti.jpg`; attachments missing `assetId/versionId` are skipped but their filenames are kept — check the raw attachment info in `notes.json`.
+- **Some images didn't download**: handwritten/graffiti notes download their rendered `graffiti.jpg`; attachments missing `assetId/versionId` are skipped and the reason is recorded in `failed-items.json`. Whether an attachment is re-downloaded is decided by the `.meta.json` sidecar (version / size / hash), never by file size alone.
 
 ---
 
@@ -178,9 +197,15 @@ The tool calls Huawei Cloud's internal APIs (a login cookie is required):
 ```bash
 pip install -r requirements.txt
 python -m unittest discover -s tests -t . -v
+
+# Static checks / typing / security scan
+pip install -r requirements-dev.txt
+ruff check .
+mypy huawei_memo_backup
+bandit -q -r huawei_memo_backup
 ```
 
-The test suite is offline: HTTP calls are replaced by fake sessions, so no real account or cookie is needed. CI runs the same command on Python 3.9 / 3.12 / 3.13 (see `.github/workflows/ci.yml`).
+The test suite is offline: HTTP calls are replaced by fake sessions, so no real account or cookie is needed. CI runs the tests on Python 3.10 / 3.12 / 3.13 plus a separate quality gate (`ruff` + `mypy` + `bandit`, see `.github/workflows/ci.yml`).
 
 ---
 

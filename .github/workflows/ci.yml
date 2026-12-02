@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    # 固定 24.04：ubuntu-latest 已升到 26.04，该镜像没有 3.9 的预编译包
+    # 固定 24.04：ubuntu-latest 已升到 26.04，该镜像没有旧版本 Python 的预编译包
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -28,3 +28,23 @@ jobs:
         run: python -m compileall -q huawei_memo_backup
       - name: Run tests
         run: python -m unittest discover -s tests -t . -v
+
+  quality:
+    # 静态检查 / 类型检查 / 安全扫描：与测试分开，失败能一眼看出是哪一类问题
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Ruff
+        run: ruff check .
+      - name: Mypy
+        run: mypy huawei_memo_backup
+      - name: Bandit
+        run: bandit -q -r huawei_memo_backup

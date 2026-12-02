@@ -5,5 +5,6 @@
   "download_attachments": true,
   "include_todos": true,
   "request_interval": 0.5,
-  "pdf_font": ""
+  "pdf_font": "",
+  "include_raw": false
 }

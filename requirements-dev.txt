@@ -1,0 +1,6 @@
+-r requirements.txt
+
+# 开发/CI 质量门禁（不参与运行时依赖）
+ruff>=0.17,<0.18
+mypy>=2.4,<3.0
+bandit>=1.9,<2.0

@@ -13,10 +13,11 @@
 - 📥 抓取华为云空间里的全部**笔记 + 待办事项**（标题、正文、创建/修改时间、分类、收藏）
 - 🖼️ **自动下载原图**并在笔记中**按原顺序还原图文混排**（文字与图片穿插的位置正确）
 - 🧩 多格式导出，**导出时可任意选择**：
-  - `json` —— 结构化数据（笔记 + 待办 + 分类、含原始字段），便于二次处理
+  - `json` —— 结构化数据（笔记 + 待办 + 分类）；加 `--include-raw` 可附带接口原始响应，便于排查接口变化
   - `txt` / `md` —— 每条笔记一个文件、**按分类分文件夹**；文件的创建/修改时间会**同步成笔记的原始时间**，方便在文件管理器里直接排序
   - `html` —— 笔记页带**按创建/修改时间正倒序排序**按钮，待办页可按原始顺序正倒序；内联图片
   - `pdf` —— 图文混排，**英文用 Times-Roman、中文内置字体**；`notes.pdf` 以标题生成书签大纲、按修改时间倒序排列
+- ✅ **备份是否完整可以核验**：每次运行都写出 `backup-report.json` / `manifest.json` / `failed-items.json`，有任何一个笔记、附件或格式失败，退出码就是 `3` 而不是 `0`
 - 🔐 通过浏览器登录态 Cookie 鉴权，**数据只在你本机处理**，不上传任何第三方服务器
 
 ---
@@ -84,7 +85,8 @@ python -m huawei_memo_backup --cookie-file cookie.txt
   "formats": ["json", "md", "html", "txt", "pdf"],
   "download_attachments": true,
   "request_interval": 0.5,
-  "pdf_font": ""
+  "pdf_font": "",
+  "include_raw": false
 }
 ```
 
@@ -107,6 +109,7 @@ python -m huawei_memo_backup --config config.json -y
 | `--no-todos` | 不导出待办事项 |
 | `--interval` | 每条详情请求间隔秒数，默认 `0.5`，避免请求过快 |
 | `--pdf-font` | 自定义 PDF 中文字体（TTF 文件路径），不填用内置字体 |
+| `--include-raw` | JSON 里附带接口原始响应（`raw_summary` / `raw_detail`），默认关闭 |
 | `-y, --yes` | 非交互模式，不弹任何提示 |
 | `-v, --verbose` | 输出调试日志 |
 
@@ -118,8 +121,12 @@ python -m huawei_memo_backup --config config.json -y
 
 ```
 output/
+├── backup-report.json      # 本次备份的统计与完整性结论
+├── manifest.json           # 笔记/附件与本地文件的索引（重跑时复用路径）
+├── failed-items.json       # 失败明细：笔记 / 附件 / 导出 / 分页
 ├── attachments/            # 自动下载的原图/附件（所有格式共用）
-│   └── 某条笔记_a1b2c3d4_1.jpg
+│   ├── 某条笔记_a1b2c3d4_1.jpg
+│   └── 某条笔记_a1b2c3d4_1.jpg.meta.json   # 附件版本/大小/哈希，用于判断要不要重下
 ├── json/
 │   └── notes.json          # 笔记 + 待办 + 分类的结构化数据（合在一起）
 ├── html/
@@ -139,8 +146,18 @@ output/
 - **json**：笔记与待办合在一个文件里。
 - **html / pdf**：笔记与待办各拆成两份。
 - **md / txt**：每条笔记按华为备忘录里的分类归到 `md/<分类>/`、`txt/<分类>/` 下；待办清单放在 `md/`、`txt/` 目录根部。
-- **重复运行**：每次运行生成新快照（`notes_2.html`、`某条笔记_2.md` …），不会覆盖旧文件，避免一次失败的运行毁掉上一份好备份。
-- **failed-notes.txt**：只有当部分笔记详情拉取失败时才会出现在输出根目录；这些笔记会被跳过而不是导出成空正文，命令以退出码 `3` 结束。
+- **重复运行**：`manifest.json` 记住每条笔记上次写到哪里，内容没改名就**原地覆盖**，不再堆出 `某条笔记_2.md`；只有标题/分类改了名才会写到新文件，旧文件保留不删。
+- **failed-notes.txt**：部分笔记详情拉取失败时出现在输出根目录；这些笔记会被跳过而不是导出成空正文，同时记入 `failed-items.json`。
+- **备份范围**：只备份列表接口 `noteList` 里的笔记，**不含回收站（`discardList`）里的已删除笔记**。
+
+### 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 所有要求的备份任务都完成（报告里 `complete: true`） |
+| `1` | 致命错误：接口结构变化、磁盘写入失败等 |
+| `2` | 配置或凭证问题：Cookie 缺失/失效、配置文件非法、Cookie 文件不存在 |
+| `3` | 部分成功：有笔记/附件/格式失败，或分页未确认完整 |
 
 ---
 
@@ -159,7 +176,9 @@ output/
 2. 详情接口返回正文 `html_content`（`<element type="Text"/Attachment">` 结构，中文为 `&#xxxxx;` 数字实体）与附件元数据。
 3. 解析器按 element 顺序还原图文；图片经 `/proxy/v1/download` 下载原图。
 
-> 这些是华为**未公开**的私有接口，可能随时调整。如果抓取失败，多半是 Cookie 失效或接口变更。建议先用 `-f json -v` 跑一遍，查看 `notes.json` 里的原始字段（`raw_summary` / `raw_detail`）排查问题。
+> 这些是华为**未公开**的私有接口，可能随时调整。如果抓取失败，多半是 Cookie 失效或接口变更。建议先用 `-f json -v --include-raw` 跑一遍，查看 `notes.json` 里的原始字段（`raw_summary` / `raw_detail`）排查问题。
+>
+> 分页：接口若返回 `nextCursor` / `hasMore` 之类的续拉字段，工具会继续翻页；翻到 200 页上限或"说有更多但没给游标"时，会在报告里标记 `pagination.complete = false`，并以退出码 `3` 结束——**不会假装已经取全**。
 
 ---
 
@@ -169,7 +188,7 @@ output/
 - **抓不到任何备忘录**：确认手机端已开启备忘录云同步且同步完成，网页端能看到笔记。
 - **PDF 中文不显示**：内置使用 reportlab 的中文字体；如仍有问题，用 `--pdf-font` 指定本机一个中文 TTF（如 Windows 的 `C:\Windows\Fonts\msyh.ttc`）。
 - **图片下载报 403**：登录会话已过期（图片下载走 `/proxy` 令牌服务，校验比文字接口更严）。重新登录 cloud.huawei.com 复制最新 Cookie 即可。
-- **图片没下载下来**：手写涂鸦笔记会下载其渲染好的 `graffiti.jpg`；若个别附件缺少 `assetId/versionId` 会跳过并保留文件名，可在 `notes.json` 中查看附件原始信息。
+- **图片没下载下来**：手写涂鸦笔记会下载其渲染好的 `graffiti.jpg`；若个别附件缺少 `assetId/versionId` 会跳过并保留文件名，失败原因写在 `failed-items.json` 里。附件是否重下由同名 `.meta.json` 里的 `version_id` / 大小 / 哈希决定，光看文件大小不算数。
 
 ---
 
@@ -178,9 +197,15 @@ output/
 ```bash
 pip install -r requirements.txt
 python -m unittest discover -s tests -t . -v
+
+# 静态检查 / 类型检查 / 安全扫描
+pip install -r requirements-dev.txt
+ruff check .
+mypy huawei_memo_backup
+bandit -q -r huawei_memo_backup
 ```
 
-测试全部离线：HTTP 调用由假 session 替代，不需要真实账号或 Cookie。CI 在 Python 3.9 / 3.12 / 3.13 上跑同一条命令（见 `.github/workflows/ci.yml`）。
+测试全部离线：HTTP 调用由假 session 替代，不需要真实账号或 Cookie。CI 在 Python 3.10 / 3.12 / 3.13 上跑测试，并单独跑一条 `ruff` + `mypy` + `bandit` 的质量门禁（见 `.github/workflows/ci.yml`）。
 
 ---
 
